@@ -403,6 +403,11 @@ final class StreamBuffer: @unchecked Sendable {
         return !done && liveness.stalled(now: now)
     }
 
+    func stallReport(now: Date = Date()) -> String {
+        lock.lock(); defer { lock.unlock() }
+        return liveness.report(now: now)
+    }
+
     /// The latest snapshot if it changed since the last take (or the stream
     /// ended); nil when there is nothing new to render.
     func take() -> (reasoning: String, visible: String, speed: Double?, progress: Double?, done: Bool)? {
@@ -418,7 +423,7 @@ private struct AgentRunContext {
     let temperature: Double
     let maxTokens: Int
     let system: String
-    let thinking: Bool
+    var thinking: Bool
     let sampling: ChatSamplingSettings
     let modalities: ModelModalities?
     var remainingTurns: Int
@@ -437,6 +442,16 @@ private struct AgentRunContext {
 
 @MainActor
 final class ChatStore: ObservableObject {
+    /// Room for the medium reasoning budget and an answer after it.
+    nonisolated static let defaultMaxTokens = 8_192
+
+    /// Minimum visible-answer reserve preserved when clamping a reasoning budget inside `maxTokens`.
+    nonisolated static let reasoningAnswerReserve = 768
+
+    /// Empty-response recovery prompt sent on a single no-tools, no-thinking finalization pass.
+    nonisolated static let emptyResponseFinalizationNote =
+        "Provide the final answer directly based on the conversation and any prior tool results, without further internal reasoning or tool calls."
+
     nonisolated static func reasoningBudget(for effort: String) -> Int? {
         switch effort {
         case "minimal": 128
@@ -446,13 +461,49 @@ final class ChatStore: ObservableObject {
         default: nil
         }
     }
+
+    /// Caps a finite reasoning budget so `maxTokens` keeps room for a visible answer.
+    nonisolated static func clampedReasoningBudget(
+        for effort: String,
+        maxTokens: Int,
+        reserve: Int = reasoningAnswerReserve
+    ) -> Int? {
+        guard let budget = reasoningBudget(for: effort) else { return nil }
+        guard maxTokens > 0 else { return budget }
+        let effectiveReserve = maxTokens > reserve ? reserve : max(1, maxTokens / 2)
+        return min(budget, max(0, maxTokens - effectiveReserve))
+    }
+
+    /// Returns true when an empty visible response warrants one no-tools, no-thinking finalization retry.
+    nonisolated static func shouldAutoFinalizeEmptyResponse(
+        wasServerAgentTurn: Bool = false,
+        wasCancelled: Bool,
+        didReportError: Bool,
+        shouldDeliverQueued: Bool,
+        hasVisibleAnswer: Bool,
+        hasToolCalls: Bool,
+        hasClosing: Bool,
+        alreadyFinalizing: Bool,
+        hadReasoning: Bool,
+        inAgentLoop: Bool,
+        finishReason: String?
+    ) -> Bool {
+        guard !wasServerAgentTurn else { return false }
+        guard !wasCancelled, !didReportError, !shouldDeliverQueued else { return false }
+        guard !hasVisibleAnswer, !hasToolCalls, !hasClosing, !alreadyFinalizing else { return false }
+        return hadReasoning || inAgentLoop || finishReason == "stop" || finishReason == "length"
+    }
     private static var configuredAgentTurnLimit: Int {
         max(1, UserDefaults.standard.object(forKey: SettingsKeys.chatAgenticMaxTurns) as? Int ?? 10)
     }
 
-    @Published var conversations: [Conversation] = []
+    @Published var conversations: [Conversation] = [] {
+        didSet { stopReadingIfGone() }
+    }
     @Published var projects: [ChatProject] = []
-    @Published var currentID: UUID?
+    @Published var currentID: UUID? {
+        didSet { stopReadingIfGone() }
+    }
     @Published var generating = false {
         didSet { keepAwake = KeepAwake.update(keepAwake, active: generating, reason: "Writing an answer") }
     }
@@ -496,6 +547,11 @@ final class ChatStore: ObservableObject {
 
     nonisolated static func contextReading(_ c: Conversation, toolTokens: Int) -> (tokens: Int, estimated: Bool) {
         if let used = current(c) { return (used, false) }
+        // a count from before the newest messages still holds everything they follow: only those are estimated, so
+        // the meter does not drop to the text estimate while a turn is being answered
+        if let used = c.contextUsed, used > 0, let at = c.contextUsedAt, at < c.messages.count {
+            return (used + c.messages[at...].reduce(0) { $0 + $1.estimatedTokens }, true)
+        }
         return (contextEstimate(c) + toolTokens, true)
     }
 
@@ -643,6 +699,13 @@ final class ChatStore: ObservableObject {
 
     var currentIndex: Int? { conversations.firstIndex { $0.id == currentID } }
     var current: Conversation? { currentIndex.map { conversations[$0] } }
+
+    /// A reply read aloud stops once it leaves the chat on screen, since its button goes with it.
+    private func stopReadingIfGone() {
+        guard let id = MessageSpeech.shared.speakingMessageID,
+              current?.messages.contains(where: { $0.id == id }) != true else { return }
+        MessageSpeech.shared.stop()
+    }
 
     func newConversation(in projectID: UUID? = nil) {
         // Reuse an existing empty conversation in the same scope instead of
@@ -895,6 +958,7 @@ final class ChatStore: ObservableObject {
               conversations[i].messages.last?.role == "assistant" else { return }
         let path = Array(conversations[i].messages.dropLast())
         beginAlternativeBranch(conversationIndex: i, messages: path)
+        lastError = nil
         stream(into: i, port: port, temperature: temperature, maxTokens: maxTokens,
                system: system, thinking: thinking, sampling: sampling, modalities: modalities)
     }
@@ -905,6 +969,7 @@ final class ChatStore: ObservableObject {
                           modalities: ModelModalities? = nil) {
         guard !generating, let i = currentIndex,
               conversations[i].messages.last?.role == "assistant" else { return }
+        lastError = nil
         stream(into: i, port: port, temperature: temperature, maxTokens: maxTokens,
                system: system, thinking: thinking,
                sampling: sampling, modalities: modalities,
@@ -1103,6 +1168,8 @@ final class ChatStore: ObservableObject {
                         dropLeadingSpace = accumulator.visible.isEmpty
                     }
                     if let progress = event.progress { buffer.writeProgress(progress) }
+                    // tool call arguments stream without text, and a long one outlasts the text limit
+                    if event.receivedToolCall { buffer.note() }
                     if event.receivedContent {
                         let now = Date()
                         if tFirst == nil { tFirst = now }
@@ -1259,7 +1326,7 @@ final class ChatStore: ObservableObject {
                         kwargs["reasoning_effort"] = sampling.reasoningEffort
                     }
                     body["chat_template_kwargs"] = kwargs
-                    if let budget = Self.reasoningBudget(for: sampling.reasoningEffort) {
+                    if let budget = Self.clampedReasoningBudget(for: sampling.reasoningEffort, maxTokens: maxTokens) {
                         body["thinking_budget_tokens"] = budget
                     }
                     body["reasoning_control"] = true
@@ -1430,21 +1497,6 @@ final class ChatStore: ObservableObject {
                                   agentDeclined: declined)
                     return (false, true)
                 }
-                if !wasCancelled && !didReportError && hadReasoning && !hasVisibleAnswer
-                    && finalToolCalls.isEmpty && closing == nil {
-                    store?.lastError = Self.emptyResponseMessage(finishReason: finalFinishReason)
-                } else if !wasCancelled && !didReportError && hasVisibleAnswer && finalToolCalls.isEmpty
-                            && finalFinishReason == "length" && !answer.hasSuffix("incomplete._")
-                            && !answer.hasSuffix("incompleta._") {
-                    // an answer cut at its token limit must not read as a finished one, nor one the context cut
-                    // as cut by its limit: Continue would not fit
-                    store?.lastError = Self.cutByContext(usage: finalUsage, maxTokens: maxTokens,
-                                                         context: Self.contextLimitSetting())
-                        ? Self.contextCutMessage() : Self.cutAnswerMessage()
-                } else if !wasCancelled && !didReportError && !hasVisibleAnswer && !hadReasoning
-                            && finalToolCalls.isEmpty && closing == nil {
-                    store?.lastError = Self.noAnswerMessage()
-                }
                 store?.lastTurnUsedServerAgent = wasAgentTurn
                 if wasAgentTurn, let used = ((finalMeta?["context"] as? [String: Any])?["used"] as? NSNumber)?.intValue {
                     store?.setContextUsed(used, for: convID)
@@ -1490,8 +1542,44 @@ final class ChatStore: ObservableObject {
                     followUp = nextAgentRun
                     followUp?.instruction = note
                     followUp?.finalizing = true
+                } else if Self.shouldAutoFinalizeEmptyResponse(
+                    wasServerAgentTurn: wasAgentTurn,
+                    wasCancelled: wasCancelled,
+                    didReportError: didReportError,
+                    shouldDeliverQueued: shouldDeliverQueued,
+                    hasVisibleAnswer: hasVisibleAnswer,
+                    hasToolCalls: !finalToolCalls.isEmpty,
+                    hasClosing: closing != nil,
+                    alreadyFinalizing: agentRun?.finalizing == true,
+                    hadReasoning: hadReasoning,
+                    inAgentLoop: agentRun != nil,
+                    finishReason: finalFinishReason
+                ) {
+                    AppLog.chat.notice("empty visible response triggers single-shot finalization pass (finish_reason=\(finalFinishReason ?? "nil", privacy: .public), had_reasoning=\(hadReasoning))")
+                    followUp = nextAgentRun
+                    followUp?.thinking = false
+                    followUp?.instruction = Self.emptyResponseFinalizationNote
+                    followUp?.finalizing = true
                 }
-                if followUp != nil { shown = "" }
+                if followUp == nil {
+                    if !wasCancelled && !didReportError && hadReasoning && !hasVisibleAnswer
+                        && finalToolCalls.isEmpty && closing == nil {
+                        store?.lastError = Self.emptyResponseMessage(finishReason: finalFinishReason)
+                    } else if !wasCancelled && !didReportError && hasVisibleAnswer && finalToolCalls.isEmpty
+                                && finalFinishReason == "length" && !answer.hasSuffix("incomplete._")
+                                && !answer.hasSuffix("incompleta._") {
+                        // an answer cut at its token limit must not read as a finished one, nor one the context cut
+                        // as cut by its limit: Continue would not fit
+                        store?.lastError = Self.cutByContext(usage: finalUsage, maxTokens: maxTokens,
+                                                             context: Self.contextLimitSetting())
+                            ? Self.contextCutMessage() : Self.cutAnswerMessage()
+                    } else if !wasCancelled && !didReportError && !hasVisibleAnswer && !hadReasoning
+                                && finalToolCalls.isEmpty && closing == nil {
+                        store?.lastError = Self.noAnswerMessage()
+                    }
+                } else {
+                    shown = ""
+                }
                 store?.finish(conversation: convID, text: shown, speed: finalSpeed,
                               mtpAccept: finalAccept, timings: finalTimings,
                               toolCalls: finalToolCalls, interim: round.interim)
@@ -1695,6 +1783,7 @@ final class ChatStore: ObservableObject {
             role: "user", content: queued.text,
             attachments: queued.attachments.isEmpty ? nil : queued.attachments,
             imageURIs: queued.imageURIs.isEmpty ? nil : queued.imageURIs))
+        lastError = nil
         stream(into: i, port: context.port, temperature: context.temperature,
                maxTokens: context.maxTokens, system: context.system, thinking: context.thinking,
                sampling: context.sampling, modalities: context.modalities)
@@ -1908,7 +1997,7 @@ final class ChatStore: ObservableObject {
                 try? await Task.sleep(for: .seconds(5))
                 guard let self, !Task.isCancelled, self.generating else { return }
                 if stream.stalled() {
-                    self.handleStreamStall()
+                    self.handleStreamStall(reason: stream.stallReport())
                     return
                 }
             }
@@ -1917,11 +2006,12 @@ final class ChatStore: ObservableObject {
 
     /// The engine stopped producing tokens while alive: treat it as a driver
     /// deadlock, stop the engine to free its memory, and tell the user.
-    private func handleStreamStall() {
-        AppLog.chat.error("stream stalled; stopping engine")
+    private func handleStreamStall(reason: String) {
+        AppLog.chat.error("stream stalled, \(reason, privacy: .public); stopping engine")
         task?.cancel()
         task = nil
         watchdog = nil
+        ServerManager.shared.active.note("the chat stopped the engine: \(reason)")
         ServerManager.shared.active.stop()
         lastError = Self.stallMessage(moe: ServerSettings.modelIsMoE(
             at: UserDefaults.standard.string(forKey: SettingsKeys.modelPath) ?? ""))
@@ -2895,7 +2985,7 @@ struct NativeChatView: View {
     @EnvironmentObject var control: ControlPanelState
     @AppStorage(SettingsKeys.chatTemp) private var temperature = 0.7
     @AppStorage(SettingsKeys.chatWidth) private var chatWidth = ChatWidth.standard.rawValue
-    @AppStorage(SettingsKeys.chatMaxTokens) private var maxTokens = 2048
+    @AppStorage(SettingsKeys.chatMaxTokens) private var maxTokens = ChatStore.defaultMaxTokens
     @AppStorage(SettingsKeys.chatSystem) private var systemPrompt = ""
     @AppStorage(SettingsKeys.chatThinking) private var thinkingEnabled = true
     @AppStorage(SettingsKeys.chatReasoningEffort) private var reasoningEffort = "medium"
@@ -2993,6 +3083,14 @@ struct NativeChatView: View {
         contextLimit > 0 && Double(maxTokens) / Double(contextLimit) > 0.5
     }
 
+    private var clampedReasoningBudget: Int? {
+        guard thinkingEnabled,
+              let raw = ChatStore.reasoningBudget(for: reasoningEffort),
+              let clamped = ChatStore.clampedReasoningBudget(for: reasoningEffort, maxTokens: maxTokens),
+              clamped < raw else { return nil }
+        return clamped
+    }
+
     /// Levels the loaded model's template validates; the usual four when it
     /// validates nothing or the template could not be read.
     private var reasoningEffortLevels: [String] {
@@ -3022,7 +3120,7 @@ struct NativeChatView: View {
     private func reasoningEffortLabel(_ level: String) -> String {
         switch level {
         case "none", "no_think": loc.t("Sin razonamiento", "No reasoning")
-        case "minimal": loc.t("Mínimo · sin presupuesto", "Minimal · no budget")
+        case "minimal": loc.t("Mínimo · 128 tokens", "Minimal · 128 tokens")
         case "low": loc.t("Bajo · 512 tokens", "Low · 512 tokens")
         case "medium": loc.t("Medio · 2.048 tokens", "Medium · 2,048 tokens")
         case "high": loc.t("Alto · 8.192 tokens", "High · 8,192 tokens")
@@ -3999,11 +4097,16 @@ struct NativeChatView: View {
                 Label(loc.t("Tokens de respuesta", "Response tokens"),
                       systemImage: "text.line.last.and.arrowtriangle.forward")
             }
-            .infoTip(loc.t("Máximo de tokens que el modelo puede generar en este turno, incluyendo razonamiento y respuesta visible. No aumenta el contexto. Recomendado: 2.048–4.096.",
-                        "Maximum tokens the model may generate this turn, including reasoning and visible answer. It does not increase context. Recommended: 2,048–4,096."))
+            .infoTip(loc.t("Máximo de tokens que el modelo puede generar en este turno, incluyendo razonamiento y respuesta visible. No aumenta el contexto. Recomendado: 8.192; un modelo que razona gasta buena parte en pensar.",
+                        "Maximum tokens the model may generate this turn, including reasoning and visible answer. It does not increase context. Recommended: 8,192; a reasoning model spends much of it thinking."))
             if maxTokensIsLarge {
                 Label(loc.t("Este límite reserva más de la mitad del contexto para una sola respuesta.",
                             "This limit reserves more than half the context for a single response."),
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange)
+            } else if let capped = clampedReasoningBudget {
+                Label(loc.t("El presupuesto de razonamiento se limita a \(capped.formatted()) tokens para dejar margen a la respuesta.",
+                            "Reasoning budget is capped at \(capped.formatted()) tokens to reserve room for the answer."),
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.orange)
             }

@@ -1,5 +1,11 @@
 # Changelog
 
+## [26.89.0] - 2026-12-22
+
+- Merge upstream ToshLLM 0.89.0 (with 0.88.1 and 0.88.2) while keeping the Bemly UI, MOSS and engine behavior.
+- Bump the three engine submodules to their latest upstream picks: llama.cpp 5e6424ef, stable-diffusion.cpp e368242a, audio.cpp ed9ee61e.
+- Version line bumped to 26.89.0.
+
 ## [26.87.34] - 2026-11-15
 
 - Bemly fork engines via git submodules; llama-server adds kvmem/HyperCore compat API surface.
@@ -9,6 +15,66 @@
 
 All notable changes to ToshLLM are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/).
+
+## [0.89.0] - 2026-12-07
+
+### Added
+
+- **LLMs: Qwen 4 models load and run (#214).** On an RX 6700 XT with 32 GB of RAM, Qwen4-35B-A3B Q4_K_M reads a 1,600-token prompt at 530 to 640 tokens per second and generates 38 to 40 with Dynamic MoE, against 355 and 24 with the classic split of 25 expert layers on the CPU. The turbo KV cache works with it from an idea by [andruwa13](https://github.com/andruwa13) in [#217](https://github.com/engeldlgado/toshllm/pull/217).
+
+### Improved
+
+- **LLMs on Radeon RX 6000 cards: Qwen3.5 generates 2% more tokens per second with the updated engine.** On an RX 6700 XT, Qwen3.5-4B Q4_K_M goes from 92.2 to 94.3 t/s, and the other models measured stay within 1%.
+
+### Fixed
+
+- **The engine builds from source with a macOS 12 or 13 SDK.** Contributed by [graydini](https://github.com/graydini) in [#149](https://github.com/engeldlgado/toshllm/pull/149).
+- **Chat: a finite reasoning effort leaves room for the answer,** so High no longer spends the whole reply limit thinking, and a turn that ends with no visible text asks once more for the answer, without reasoning or tools, instead of ending on a notice. Minimal shows its 128-token budget. Contributed by [andruwa13](https://github.com/andruwa13) in [#194](https://github.com/engeldlgado/toshllm/pull/194).
+- **LLMs: under the automatic memory plan, saved conversation caches keep a folder of their own (#200),** apart from the one for hand-picked cache types, and the log header shows the flash attention value the engine was given.
+- **LLMs: Dynamic MoE is no longer planned for a model whose experts have no gate, such as Nemotron-H (#195),** which failed at start with "no expert bank". When Dynamic MoE is chosen by hand for one of those, or for a looped model like Inkling 2, the plan falls back to what Auto would pick instead of finding no configuration.
+- **LLMs: a streaming request that waited past the ping interval no longer gets a `data: null` line before its first chunk (#215),** which stopped clients that read every data line as JSON.
+- **LLMs: with an API key set, the engine's web page loads again and asks for the key (#213),** instead of staying blank.
+- **LLMs: the layer split across GPUs stays balanced on MoE models that open with a dense block (#219),** such as MiniCPM5.
+- **LLMs: a model outside the catalog is offered as many expert layers as its file has (#197, #209),** so a looped model like Inkling 2, with 24 blocks, no longer gets 48.
+- **LLMs: Dynamic MoE no longer counts the experts of the MTP block when the head is off or left out (#206),** which kept about half a GiB of RAM for nothing on Qwen3.x MoE models.
+- **LLMs: with a turbo cache, flash attention no longer sets aside an f16 copy of the cache it never uses,** which leaves that VRAM to the model. Contributed by [andruwa13](https://github.com/andruwa13) in [#221](https://github.com/engeldlgado/toshllm/pull/221).
+- **Chat: Regenerate, Continue and a queued message clear the error banner of the turn before (#204).**
+- **Chat: the context meter no longer drops while a turn is answered (#211);** it adds the new messages to the last count instead of falling back to an estimate from the text.
+
+## [0.88.2] - 2026-11-26
+
+### Added
+
+- **Chat: a button reads an answer aloud with the Mac's own voices (#176).** It picks the best installed voice for the answer's language, leaves out the reasoning, code and link addresses, and stops when the chat it belongs to is left. Contributed by [andruwa13](https://github.com/andruwa13) in [#185](https://github.com/engeldlgado/toshllm/pull/185).
+- **LLMs: Inkling 2 models load and run (#174),** from files in the looped layout (the repository root or `Mainline_Support/` in Unsloth's repos). The automatic plan loads a file whole when it fits on the card, and otherwise moves the layers its passes don't repeat to the CPU first; experts stored in NVFP4 run on the CPU, since the card has no kernel for them. Dynamic MoE stays off for them, and a file in the old layout is named as such instead of looking damaged. Replies still end with a visible `<|end_message|>` (#183). Contributed by [eliasMan](https://github.com/eliasMan) in [#182](https://github.com/engeldlgado/toshllm/pull/182).
+
+### Improved
+
+- **LLMs on Polaris and Vega cards: the turbo KV cache rotates queries and attention output with the whole wave** instead of one thread per group. Contributed by [andruwa13](https://github.com/andruwa13) in [#171](https://github.com/engeldlgado/toshllm/pull/171).
+
+### Fixed
+
+- **MCP: importing a remote server's configuration keeps its headers (#189),** so a server that needs an `Authorization` header connects instead of failing with 401. Contributed by [andruwa13](https://github.com/andruwa13) in [#190](https://github.com/engeldlgado/toshllm/pull/190).
+- **LLMs on Polaris and Vega cards: a model with F8 or TQ weights no longer aborts while reading the prompt;** what those cards have no kernel for runs on the CPU. Contributed by [andruwa13](https://github.com/andruwa13) in [#173](https://github.com/engeldlgado/toshllm/pull/173).
+- **LLMs on Polaris and Vega cards: Dynamic MoE leaves room for the gate and up experts the card fuses (#187),** so the bounded mode no longer fails at start and mixed execution no longer turns itself off. Contributed by [andruwa13](https://github.com/andruwa13) in [#188](https://github.com/engeldlgado/toshllm/pull/188).
+- **LLMs: Dynamic MoE no longer crashes the engine when one layer's experts are in a format the card can't multiply in a batch, such as NVFP4;** that layer stays on the CPU. Models whose layers share their experts, like Inkling 2, now answer correctly with it, though the automatic plan keeps them on the classic split, which measured twice as fast.
+- **LLMs: GPU layers on Auto keeps the whole model on a discrete card again (#178).** It tries a smaller batch before moving layers to the CPU, and a vision projector that would push layers off the card loads on the CPU instead. Contributed by [andruwa13](https://github.com/andruwa13) in [#179](https://github.com/engeldlgado/toshllm/pull/179).
+- **LLMs: a long context no longer overfills a small discrete card while reading the prompt (#192).** When the faster way needs more memory than the card has free, the engine falls back to one that takes far less: Gemma 4 E4B at 64K context needs 786 MiB instead of 1785.
+- **Ukrainian: clearer wording for prompt processing, voice detection and multi-GPU settings.** Contributed by [andruwa13](https://github.com/andruwa13) in [#186](https://github.com/engeldlgado/toshllm/pull/186).
+
+## [0.88.1] - 2026-11-24
+
+### Improved
+
+- **LLMs: the engine uses one thread per physical core by default, like llama.cpp, instead of 6 (#180).** It matters most with experts on the CPU of a Mac with many cores. A count set in Settings is kept.
+- **LLMs: when several MTP head files fit a model, its MTP setting lists them to choose one (#180).** The app still never picks one for you, and Settings points to the model's card.
+- **LLMs: in the multi-model router, a model's own extra arguments apply to that model (#175).** `-c 65536` there sets its context instead of the size fitted to VRAM, without changing the other models.
+- **Chat: replies can be 8,192 tokens long by default instead of 2,048 (#180),** so a reasoning model at the medium level has room to answer after thinking. The setting warns when the reasoning budget can use the whole limit.
+
+### Fixed
+
+- **Chat: a tool call that writes a long file no longer stops the engine as if it had hung (#184).** The watchdog counted only text, and a tool call's arguments arrive without any; the server log now says which limit stopped it.
+- **LLMs: an MTP head kept in the `MTP` folder beside its model is used.** On a disk that ignores case the folder was read twice, so the head looked like two and none was chosen.
 
 ## [0.88.0] - 2026-11-18
 
