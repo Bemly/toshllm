@@ -65,16 +65,6 @@ struct HardwareInfo {
         }
     }
 
-    /// The engine's own default thread count: performance cores where macOS reports them, else physical cores.
-    static let defaultThreads: Int = {
-        for name in ["hw.perflevel0.physicalcpu", "hw.physicalcpu"] {
-            var value: Int32 = 0
-            var size = MemoryLayout<Int32>.size
-            if sysctlbyname(name, &value, &size, nil, 0) == 0, value > 0 { return Int(value) }
-        }
-        return 6
-    }()
-
     static func detect() -> HardwareInfo {
         func sysctlString(_ name: String) -> String {
             var size = 0
@@ -185,12 +175,7 @@ struct ModelSpec {
         // Q4 is roughly 0.57 GB per billion parameters
         let params = max(0.1, gb - lazyGB) / 0.57
         let active = isMoE ? (ModelName.activeParamsB(name) ?? params * 0.11) : 0
-        // the file's own block count: looped models repeat their blocks, and --n-cpu-moe counts the blocks
-        let md = path.isEmpty ? nil : GGUFMetadataCache.metadata(at: path)
-        let blocks = md?.uint32(forSuffix: "block_count").map(Int.init) ?? 0
-        let nextn = md?.uint32(forSuffix: "nextn_predict_layers").map(Int.init) ?? 0
-        let layers = blocks > nextn ? blocks - nextn : (isMoE ? 48 : 40)
-        var spec = ModelSpec(fileGB: gb, paramsB: params, layers: layers,
+        var spec = ModelSpec(fileGB: gb, paramsB: params, layers: isMoE ? 48 : 40,
                              isMoE: isMoE, activeParamsB: active,
                              kvBytesPerToken: path.isEmpty ? 0 : kvBytesPerToken(atPath: path))
         spec.apply(resolved)
