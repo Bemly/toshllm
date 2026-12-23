@@ -6,6 +6,26 @@ import AVKit
 import AVFoundation
 import SwiftUI
 
+/// `AVKit.VideoPlayer` is gone from the macOS 26 SDK (the SwiftUI overlay no longer ships),
+/// so the preview wraps the AppKit player view instead.
+private struct VideoPlayerView: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.controlsStyle = .floating
+        view.videoGravity = .resizeAspect
+        view.player = player
+        return view
+    }
+
+    func updateNSView(_ view: AVPlayerView, context: Context) {
+        if view.player !== player {
+            view.player = player
+        }
+    }
+}
+
 struct AudioMediaPreview: View {
     @ObservedObject var studio: AudioStudioController
     @ObservedObject private var playback: AudioPlaybackState
@@ -22,7 +42,7 @@ struct AudioMediaPreview: View {
     var body: some View {
         VStack(spacing: 12) {
             if studio.isVideo, let player = studio.player {
-                VideoPlayer(player: player)
+                VideoPlayerView(player: player)
                     .frame(minHeight: 180, idealHeight: 240, maxHeight: 320)
                     .clipShape(.rect(cornerRadius: 10))
             } else {

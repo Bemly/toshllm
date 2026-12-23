@@ -1,5 +1,12 @@
 # Changelog
 
+## [26.88.0] - 2026-12-23
+
+- Engines re-synced to upstream: llama.cpp v1.2.0-290 (upstream 5e6424ef9), audio.cpp (upstream ed9ee61e), stable-diffusion.cpp (upstream e368242a).
+- llama.cpp: fork acceleration preserved through the merge (ToshGEMM, FA-RDNA2, TurboQuant, dmoe, kv_rows); decode graph padding lowered from 256 to 64 K/V cells, which stops flash attention from attending padded cells (`LLAMA_KV_PAD_GRAPH` overrides).
+- Metal: precompiled `kernels/*.metallib` with fingerprint are used at load; no JIT fallback on AMD.
+- Verified on MTL0 (AMD Radeon RX 6800): pp/tg at parity or better than 26.87.34, audio ASR runs on Metal.
+
 ## [26.87.34] - 2026-11-15
 
 - Bemly fork engines via git submodules; llama-server adds kvmem/HyperCore compat API surface.
